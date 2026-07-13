@@ -2,6 +2,34 @@
 
 모든 변경 내역을 날짜와 함께 기록합니다. 최신 항목이 위로 옵니다.
 
+## 2026-07-14
+
+### 요약 라우터 모델 gpt-4o-mini → gpt-4.1-mini (긴 전사 토큰 한계 방어)
+- **배경**: `summarizer.py`는 전사 전체를 한 번에 LLM에 넣는다(청킹 없음). 82분 전사 실측 = 5만자/32.6K토큰(397토큰/분) → **5시간 환산 약 119K 토큰**. 라우터가 gpt-4o-mini(컨텍스트 128K)라 5시간이면 시스템 프롬프트·출력 여유까지 더해 **128K 초과 위험**(요약 gpt-4.1은 1M이라 무관).
+- **변경**: `.env`/`.env.example` `OPENAI_ROUTER_MODEL=gpt-4o-mini → gpt-4.1-mini`(컨텍스트 1M, 저렴). 이제 라우터·요약 둘 다 1M → 5~6시간(약 12만 토큰)도 12%로 여유(약 25시간 분량까지).
+- **검증**: 라이브(v0.3.0) `/summarize` 실호출 — 라우터 operations 분류·요약 정상 생성 확인.
+- **후속(품질)**: 토큰은 들어가지만 초장문 1회 요약은 "lost in the middle"로 세부 누락 가능 → 3시간+는 구간별→계층 요약이 품질에 유리(별도 작업). Clova diarization 3인→9화자 과분리도 요약 품질 영향.
+
+### STT Clova Speech 길이 기반 sync/async(callback) 분기 — 최대 6시간 녹음 지원
+- **배경**: 4~5시간 회의녹음 지원 필요. 기존 `completion: "sync"`는 Clova 한계상 최대 2시간이고, 커넥션 장시간 유지(앞단 idle timeout) 문제로 긴 음성 처리 불가.
+- **결정**: 파일 길이로 경로 분기. **30분 미만은 sync**(응답에 결과 인라인), **30분 이상·대용량·길이불명은 async**(최대 6시간). sync/async 모두 파일 하나를 통째로 넘기므로 화자분리 전역 일관(청크 분할·stitching 불필요). sync 임계 30분은 idle timeout 회피용 보수값(82분 파일 sync 처리 45초 실측 → 30분은 훨씬 짧아 안전).
+- **⚠️ 실인증 검증으로 설계 교정(중요)**: 최초엔 async를 "제출→token→폴링으로 결과 수신"으로 구현했으나, **실제 Clova로 검증한 결과 폴링으론 결과를 못 받음**을 확인. `GET /recognizer/{token}`은 상태만 주고 segments는 항상 빈 배열, async submit은 `callback` 또는 `resultToObs` 필수(둘 다 없으면 400). → **callback 방식으로 전면 재설계.** 실측 안 했으면 전 async 요청이 빈 결과로 나갈 뻔함.
+- **async(callback) 흐름**: 제출 시 `callback={공개URL}/stt/clova-callback?jobId=..&secret=..` 지정 → Clova가 완료 시 그 URL로 결과(segments) POST → 신설 webhook이 정규화 후 job 완료 저장. 클라이언트는 여전히 `GET /stt/results/{job_id}` 폴링(계약 유지). 장시간 백그라운드 폴링 스레드 없음.
+- **변경 파일**:
+  - `app/services/clova_client.py`: `transcribe_sync`(인라인 결과) / `submit_async`(callback 지정 후 token 반환) / `build_transcription`(sync·callback 공통 정규화) / `use_sync`(길이·용량 판정) / `callback_config`. 폴링 로직·`ClovaTimeoutError` 제거.
+  - `app/services/transcriber.py`: `_run_transcription`가 `use_sync`로 분기 — sync는 즉시 완료, async는 `submit_async`(callback URL 구성) 후 processing 유지. `complete_from_callback` 추가(Clova callback 수신 처리). `_JobRecord.token` 추가.
+  - `app/main.py`: `POST /stt/clova-callback` webhook 신설(OpenAPI 미노출, secret 검증). 클라이언트용 API는 무변경.
+  - `requirements.txt`: `mutagen==1.47.0` 추가(디코딩 없이 메타데이터로 길이 추출, ffmpeg 불필요).
+  - `.env.example`: `CLOVA_SYNC_MAX/TIMEOUT_SECONDS`, `CLOVA_DETECT_MAX_BYTES`, `CLOVA_UPLOAD_TIMEOUT_SECONDS`, `CLOVA_CALLBACK_BASE_URL`(async 필수), `CLOVA_CALLBACK_SECRET`.
+- **메모리 방어**: 길이 감지(mutagen)는 `io.BytesIO`로 전체 복사해 순간 메모리 2배 → `CLOVA_DETECT_MAX_BYTES`(256MB) 초과는 감지 스킵하고 async(대용량=긴 파일). 감지 실패(미지원·깨진 헤더)는 async 폴백이라 오판이 correctness를 깨지 않음.
+- **콜백 payload result=SUCCEEDED 버그 실측 교정**: 라이브 배포 후 실제 콜백을 받아보니 payload의 `result`가 `SUCCEEDED`(sync 응답은 `COMPLETED`)라 성공 판정 집합에서 빠져 전 async가 실패 처리됨 → `_TERMINAL_SUCCESS`에 `SUCCEEDED/SUCCESS` 추가. `complete_from_callback`에 콜백 수신 구조 로깅 추가(`[clova-callback]`).
+- **실인증 검증 완료(type6_122m_3people.mp3, 82분)**:
+  - sync 실호출 → 981 segments 인라인, `_normalize_segments` 정규화 정상(speaker.label 기반).
+  - **async 콜백 왕복 프로덕션 실측 성공** — 라이브(https://note.donkey.ai.kr, v0.3.0)에 업로드 → async 제출 → Clova가 실제로 `/stt/clova-callback` 호출 → **segments=981 콜백으로 수신 → job COMPLETED**. 콜백 body 구조: `result=SUCCEEDED`, keys=[segments, speakers, text, confidence, ...], segments=981.
+  - FastAPI TestClient E2E 11종(sync 완료, async 제출→callback 수신→완료, secret 검증/jobId 유실 시 token 폴백/실패 payload, base URL 미설정 실패, 대용량 스킵, 415/413/404/409, 동시 30건 레이스 없음).
+- **배포**: Docker 이미지 재빌드(mutagen 포함) → `donkey-note-api` 컨테이너 교체(단일 워커, 롤백 태그 `donkey-note:pre-callback`). `.dockerignore` 신설(.env·대용량 제외). 앱 버전 0.2.0→0.3.0.
+- **후속 과제(미포함)**: (1) job store가 in-memory dict라 **callback이 제출과 다른 워커에 도달하면 job을 못 찾음** → 멀티워커 배포엔 Redis/DB 승격 필수(단일 워커면 동작). (2) async 실패 시 callback이 안 올 수 있어 무기한 processing 가능 → job TTL/reaper 필요. (3) Clova diarization이 3인 회의를 9화자로 과분리 관측 → 화자수 힌트(diarization 파라미터) 튜닝 별도 이슈.
+
 ## 2026-06-26
 
 ### 요약 출력 모바일 가독성 우선 — common.py 작성 규칙 재조정

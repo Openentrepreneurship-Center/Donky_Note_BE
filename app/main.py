@@ -23,6 +23,7 @@ from app.services.summarizer import (
     SummarizerError,
     summarize_transcript,
 )
+from app.services.clova_client import callback_config
 from app.services.transcriber import (
     AudioFileRequiredError,
     AudioFileTooLargeError,
@@ -32,13 +33,14 @@ from app.services.transcriber import (
     TranscriptionInProgressError,
     TranscriptionTimeoutError,
     UnsupportedAudioFormatError,
+    complete_from_callback,
     enqueue_transcription,
     fetch_transcription_result,
 )
 
 app = FastAPI(
     title="DonkeyNote STT & Summarize API",
-    version="0.2.0",
+    version="0.3.0",
     description=(
         "화자분리 STT 전사 + 5개 프레임워크 자동 요약 API.\n\n"
         "흐름: `POST /stt/transcribe` → `job_id` 받기 → `GET /stt/results/{job_id}` 폴링 "
@@ -308,3 +310,30 @@ def get_transcription_result(job_id: str) -> TranscriptResultResponse:
         text=result.text,
         segments=result.segments,
     )
+
+
+@app.post(
+    "/stt/clova-callback",
+    tags=["stt"],
+    summary="[내부] Clova async 결과 수신 webhook",
+    include_in_schema=False,
+)
+async def clova_callback(request: Request, jobId: str = "", secret: str = ""):
+    """Clova가 async 전사 완료 시 결과를 POST하는 내부 콜백.
+
+    긴 파일은 결과를 폴링으로 못 받고 이 URL로 결과를 전달받는다.
+    클라이언트가 부르는 엔드포인트가 아니며(OpenAPI 미노출), 제출 시
+    `callback=.../stt/clova-callback?jobId=..&secret=..` 로 지정된다.
+    """
+    _, expected_secret = callback_config()
+    if expected_secret and secret != expected_secret:
+        raise_api_error(403, ERROR_CODE_INTERNAL_SERVER_ERROR, "invalid callback secret")
+    try:
+        body = await request.json()
+    except Exception:  # noqa: BLE001 — 비정상 payload
+        raise_api_error(400, ERROR_CODE_INVALID_REQUEST, "callback body must be json")
+    # jobId(쿼리) 없으면 body의 token으로 역해석. 끝내 못 찾으면 200 ack(재시도 폭주 방지).
+    resolved = complete_from_callback(jobId, body)
+    if resolved is None:
+        return {"status": "ignored", "reason": "unknown job"}
+    return {"status": "ok", "job_id": resolved}

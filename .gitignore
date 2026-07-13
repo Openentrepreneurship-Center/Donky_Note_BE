@@ -43,3 +43,13 @@ htmlcov/
 case.txt
 cases/
 *.case.txt
+
+# 오디오/미디어 (테스트·회의 원본 — 대용량·민감, 커밋 금지)
+*.mp3
+*.wav
+*.m4a
+*.mp4
+*.ogg
+*.flac
+*.webm
+*.aac

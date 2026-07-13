@@ -1,0 +1,33 @@
+# 빌드 컨텍스트 최소화 + 시크릿/대용량 제외
+.git
+.gitignore
+.dockerignore
+.env
+.env.*
+!.env.example
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# 대용량/민감 데이터·로그 (이미지에 불필요)
+*.mp3
+*.wav
+*.m4a
+*.mp4
+*.ogg
+*.flac
+*.webm
+*.aac
+*.log
+case.txt
+case_summary_result.txt
+*_logs_*.txt
+*_errors_*.txt
+CHANGELOG.md
+README.md
+*.md
+tools/
