@@ -2,6 +2,51 @@
 
 모든 변경 내역을 날짜와 함께 기록합니다. 최신 항목이 위로 옵니다.
 
+## 2026-07-21
+
+### 요약 "다음 액션" 담당자 `[미정]` 과잉 표기 개선
+- **배경**: 실제 요약 케이스(`summarize` request_id `7125ca9f28ca438aaf2c19cdeb6253d3`)에서, transcript에 담당자가 드러나 있는 액션이 `[미정]`으로 뭉개짐. 해당 스크립트는 화자가 "우리랑 나랑 하나씩 맡아서"라며 분담을 명시했는데도 담당자 미상으로 처리됨.
+- **원인**: `common.py`의 "발화자 라벨(참석자N)을 실명으로 단정 금지 → 근거 없으면 [미정]" 규칙을 모델이 **"실명이 없다 = 담당자 없음 = [미정]"** 으로 과잉 적용. 발화자 라벨 자체가 유효한 담당자라는 점이 명시되지 않았음.
+- **변경 파일**:
+  - `app/prompts/common.py`: [인물·대상 식별] 규칙에, 실명만 특정 못 할 뿐 담당자가 드러나면 발화자 라벨(참석자N)을 담당자로 쓰고, "내가 할게"·"하나씩 맡자" 같은 분담 발화도 담당자로 잡으라고 명시. `[미정]`은 맡을 사람을 전혀 알 수 없을 때로 한정.
+  - `app/prompts/planning.py`·`kpt.py`·`operations.py`·`solving.py`: 각 액션 섹션에 "담당자는 발화자 라벨(참석자N)이나 실명으로 적고, 여러 명 분담 시 모두 표기(예: [참석자1·참석자2]), 정말 드러나지 않을 때만 [미정]" 규칙 추가.
+- **검증**: 프로덕션 모델(gpt-4.1)로 위 케이스 transcript를 동일 파이프라인(assemble_transcript → planning 프롬프트)으로 재요약 → 문제 액션이 `[미정]` → `[참석자1·참석자2] … 분담하여 수정 작업 진행`으로 개선됨 확인. 나머지 두 액션의 기존 담당자 표기는 유지.
+- **배포 완료**: `donkey-note:latest` 재빌드 → `donkey-note-api` 컨테이너 교체(단일 워커, `--env-file .env`, 포트 `127.0.0.1:18080`, 롤백 태그 **`donkey-note:pre-assignee-fix`**). 배포 전 안전점검 — 실행 중 컨테이너 코드와 작업 트리를 직접 diff해 **차이가 프롬프트 5개 파일뿐**임을 확인(STT async 코드는 이미 프로덕션 반영 상태), requirements/env 드리프트 없음. 라이브 검증 — `https://note.donkey.ai.kr/health` 200, 배포 컨테이너 `/summarize`에 위 케이스 재호출 → **모든 액션 담당자 표기, `[미정]` 미출현** 확인.
+
+## 2026-07-15
+
+### 음성 URL 전사 엔드포인트 신설 — `POST /stt/transcribe-url`
+- **배경**: 요청자(Supabase Edge Function)가 음성 파일 바이트를 멀티파트로 올리는 대신 **음성 파일 URL만 전달**하고, 센터 서버가 그 URL을 직접 다운로드해 전사하도록 요구. Edge Function이 대용량 바이트를 중계하지 않아도 됨.
+- **범위**: **음성을 전달받는 방식만 다르고 이후는 기존과 완전히 동일.** 결과 조회는 기존 폴링 API(`GET /stt/results/{job_id}`) 그대로 사용하며, 결과 push 콜백은 만들지 않음. 기존 업로드 API(`POST /stt/transcribe`)는 무변경 유지(신규 엔드포인트 추가 방식).
+- **URL 실패는 전용 에러 코드로 분리**: 음성을 받아오는 단계의 실패(요청자 조치 대상)와 전사 엔진 실패(우리 조치 대상)를 요청자가 구분할 수 있어야 함 → 폴링 응답에서
+  - `502 AUDIO_DOWNLOAD_FAILED` — URL 만료·오타·권한·원본 서버 오류·연결 실패 (신설)
+  - `413 AUDIO_FILE_TOO_LARGE` — 다운로드한 파일이 2GB 초과 (기존 코드 재사용, 업로드 경로와 동일 의미)
+  - `500 TRANSCRIPTION_FAILED` — 음성은 정상 수신했으나 Clova 실패 (기존 의미 그대로 유지)
+- **변경 파일**:
+  - `app/services/transcriber.py`: `enqueue_transcription_from_url`(job 등록 후 즉시 job_id 반환), `_run_url_transcription`(백그라운드 워커: 다운로드 → 감사 로그 → 기존 `_run_transcription` 재사용), `_download_audio`(httpx 스트리밍), `_filename_from_url`, `_resolve_content_type`, `AudioDownloadError`, `AUDIO_DOWNLOAD_TIMEOUT_SECONDS`(기본 1800초). 실패 원인 구분자 `FAIL_AUDIO_DOWNLOAD/FAIL_AUDIO_TOO_LARGE/FAIL_TRANSCRIPTION`을 `_JobRecord.error_code`에 저장 → `fetch_transcription_result`가 원인별로 다른 예외를 다시 던짐.
+  - `app/schemas.py`: `TranscribeUrlRequest`(`audio_url` 단일 필드). 응답은 기존 `TranscribeResponse` 재사용.
+  - `app/main.py`: `POST /stt/transcribe-url` 신설. `ERROR_CODE_AUDIO_DOWNLOAD_FAILED` 추가 및 `/stt/results` 조회에 502/413 매핑. OpenAPI 설명에 두 전사 진입점 명시.
+  - `app/services/audit_log.py`: `log_stt_result`에 `error_code` 필드 추가(S3 실패 로그에서 원인 구분).
+  - `.env.example`: `AUDIO_DOWNLOAD_TIMEOUT_SECONDS` 추가.
+- **설계 결정**:
+  - **다운로드도 백그라운드**: 2GB까지 받을 수 있어 요청 스레드에서 받으면 응답이 막힘 → job 등록 후 즉시 job_id 반환. 그래서 URL이 잘못돼도 `POST /stt/transcribe-url` 응답 자체는 200이며, 실패는 폴링 시 위 에러 코드로 드러남.
+  - **URL 검증 없음**(요청자 신뢰 전제, 협의된 결정). 단 2GB(Clova 파일 한도) 초과는 스트리밍 도중 중단해 메모리 방어. 서명 URL 대응 위해 파일명은 쿼리 제외한 경로에서 추출(퍼센트 디코딩).
+  - **content-type**: 응답 헤더 우선, 없거나 "내용 미상"(`application/octet-stream` / S3의 `binary/octet-stream`)이면 확장자로 추정(Clova에 넘길 값 확보). ⚠️ 확장자 없는 키(UUID 등) + 스토리지가 content-type을 모르는 조합이면 `application/octet-stream`으로 Clova에 넘어감 → **URL의 키에는 확장자를 남기는 것을 권장**.
+  - **URL은 스토리지 무관**: 단순 HTTP GET이라 Supabase 서명 URL / S3 presigned·퍼블릭 / CloudFront 모두 동작(검증 없음). 단 `s3://` 같은 비 HTTP 스킴은 불가(→ `AUDIO_DOWNLOAD_FAILED`). 리다이렉트는 따라감(`follow_redirects=True`).
+  - 다운로드 단계의 예상 밖 예외도 `AUDIO_DOWNLOAD_FAILED`로 분류 — 아직 Clova에 넘기기 전이라 전사 실패로 보고하면 원인 오도.
+  - 감사 로그(`log_stt_request`/`log_stt_audio`)는 다운로드가 끝나야 크기·포맷을 알 수 있어 업로드 경로와 달리 워커 안에서 호출.
+- **검증**: 로컬 HTTP 서버로 **실제 파일 서빙 → 실제 다운로드** E2E(Clova만 가짜) 19종 통과 — 다운로드 바이트 일치(1MB), 한글·공백 파일명+쿼리스트링 URL에서 파일명 복원, content-type 해석, 기존 폴링 API로 completed·segments 조회, **404 URL → 502 AUDIO_DOWNLOAD_FAILED / 연결거부 → 502 / 한도초과 → 413 / Clova 실패 → 500 TRANSCRIPTION_FAILED 4종이 서로 구분됨**, `audio_url` 누락 시 422, **기존 업로드 API 회귀 없음**.
+- **미결(기존과 동일한 제약)**: job store가 in-memory dict라 단일 워커 전제 유지.
+- **배포 완료 (v0.3.0 → v0.4.0)**: `donkey-note:latest` 재빌드 → `donkey-note-api` 컨테이너 교체(단일 워커, `--env-file .env`, 롤백 태그 **`donkey-note:pre-url-api`**). 라이브(https://note.donkey.ai.kr) 검증 — OpenAPI에 `/stt/transcribe-url` 노출, `audio_url` 누락 422, 잘못된 URL → 502 `AUDIO_DOWNLOAD_FAILED`.
+- **라이브 실전 왕복 성공**: 실제 음성 URL → 서버 다운로드 → Clova async 제출 → **콜백 수신(`result=SUCCEEDED`, segments=11) → completed**, 화자분리 5명 정규화 확인. 기존 업로드 API도 실호출 회귀 없음(completed, segments=11). S3 감사 로그 적재 확인(request/result/audio `source.mp3` 각 3건).
+
+### ⚠️ 배포 중 발생·수정: `.env` 인라인 주석이 값에 섞여 async 전사 전면 실패
+- **사고**: 신규 컨테이너를 `--env-file .env`로 띄웠더니 **모든 async(긴 파일) 전사가 Clova 400 `ERROR_REQUEST_PARAMETER: 잘못된 URL입니다`로 실패.** 원인은 코드가 아니라 환경변수 — `docker --env-file`은 **인라인 주석을 값의 일부로** 넘긴다. `CLOVA_CALLBACK_BASE_URL=https://note.donkey.ai.kr   # 배포 서버 공개 베이스 URL` → 값 전체가 URL로 들어가 Clova가 거부. 라이브 실전 테스트로 즉시 발견·복구(다운타임 중 sync 짧은 파일은 정상, async만 영향).
+- **왜 사전 점검을 통과했나**: 배포 전 "기존 컨테이너 env vs .env" 드리프트 비교를 **주석을 떼고** 했음 → docker의 실제 해석과 다른 기준으로 비교해 오염을 못 봄. **교훈: env 비교는 배포 도구가 실제로 넘기는 값(`docker inspect`)으로 검증할 것.**
+- **동일 계열 잠복 버그**: python-dotenv는 값이 비고 주석만 있으면(`KEY=   # 설명`) **주석 문자열 자체를 값으로** 읽는다. `.env.example`의 `CLOVA_CALLBACK_SECRET`이 이 상태였음 → 그대로 복사해 쓰면 콜백 시크릿 불일치로 **Clova 콜백이 403 거부되어 긴 파일 전사가 조용히 전부 실패**할 뻔함.
+- **조치**: `.env`·`.env.example` 전 키의 인라인 주석을 윗줄로 이동(**값은 무변경** — dotenv 파싱 결과 동일함을 검증, 신규 컨테이너 env가 배포 전 운영 env와 16/16 일치 확인). `.env.example` 상단에 "값 뒤 같은 줄 주석 금지" 경고 추가. 두 파일 모두 dotenv 해석 == docker 해석임을 전수 검사로 확인.
+- **후속 제안(미적용)**: `.env` 오염은 조용히 기본값 폴백으로 이어져 발견이 늦다(`CLOVA_UPLOAD_TIMEOUT_SECONDS=3600  # ...`은 float 파싱 실패 → 기본 1800으로 조용히 강등돼 있었음). 기동 시 필수 env 형식 검증(fail-fast) 추가 검토.
+
 ## 2026-07-14
 
 ### 요약 라우터 모델 gpt-4o-mini → gpt-4.1-mini (긴 전사 토큰 한계 방어)
